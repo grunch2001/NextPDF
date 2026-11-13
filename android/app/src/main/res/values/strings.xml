@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">NextPDF</string>
+    <string name="title_activity_main">NextPDF</string>
+    <string name="package_name">de.luisschuster.nextpdf</string>
+    <string name="custom_url_scheme">de.luisschuster.nextpdf</string>
+</resources>
