@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { degrees, PDFArray, PDFDict, PDFDocument, PDFName, PDFString } from '@cantoo/pdf-lib';
-import type { InkElement } from '../src/model/types';
+import type { InkElement, PageElement, TextElement } from '../src/model/types';
 import { readAnnotatedPdf, writeAnnotatedPdf } from '../src/pdf/annotate';
 import { applyMatrix, displayToUser, invertMatrix, pdfLayout } from '../src/pdf/layout';
 
@@ -16,8 +16,9 @@ async function samplePdf(opts: { rotate?: number; encrypt?: 'AES-128' | 'AES-256
     annots.push(doc.context.register(doc.context.obj({ Type: 'Annot', Subtype: 'Text', Rect: [10, 10, 30, 30], Contents: PDFString.of('Notiz aus Acrobat') })));
   }
   if (opts.nextNoteText) {
-    // a text box as NextNote writes it: NextPDF leaves it in the file
-    const data = { v: 1, el: { id: 'txt1', type: 'text', x: 60, y: 200, w: null, z: 4, updatedAt: 1003, doc: { type: 'doc', content: [] } } };
+    // a text box as NextNote writes it (page-local coordinates)
+    const doc0 = { type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Hallo' }] }] };
+    const data = { v: 1, el: { id: 'txt1', type: 'text', x: 60, y: 200, w: null, z: 4, updatedAt: 1003, doc: doc0 } };
     annots.push(
       doc.context.register(
         doc.context.obj({
@@ -58,7 +59,7 @@ function elementsOn(pages: { w: number; h: number }[]): InkElement[] {
   return [pen, marker, ellipse];
 }
 
-const byId = (els: InkElement[]) => Object.fromEntries(els.map((e) => [e.id, e]));
+const byId = (els: PageElement[]) => Object.fromEntries(els.map((e) => [e.id, e]));
 
 async function annotationsOf(bytes: Uint8Array) {
   const doc = await PDFDocument.load(bytes);
@@ -118,16 +119,55 @@ describe('PDF annotations', () => {
     expect(await annotationsOf(back.clean!)).toEqual([['/Text'], []]);
   });
 
-  it("keeps NextNote's text boxes in the file", async () => {
+  it("reads NextNote's text boxes and writes them back", async () => {
     const original = await samplePdf({ nextNoteText: true });
     const first = await readAnnotatedPdf(original);
-    expect(first.elements).toEqual([]);
-    const out = await writeAnnotatedPdf(first.clean ?? original, first.pages, { elements: byId(elementsOn(first.pages).slice(0, 1)), tombstones: {} });
+    const slot = pdfLayout(first.pages).slots[0];
+    expect(first.elements).toHaveLength(1);
+    const txt = first.elements[0] as TextElement;
+    expect(txt).toMatchObject({ id: 'txt1', type: 'text', x: slot.x + 60, y: slot.y + 200, w: null });
+    expect(await annotationsOf(first.clean!)).toEqual([[], []]);
+    const all = [txt, ...elementsOn(first.pages).slice(0, 1)];
+    const out = await writeAnnotatedPdf(first.clean!, first.pages, { elements: byId(all), tombstones: {} });
     expect(await annotationsOf(out)).toEqual([['/FreeText', '/Ink'], []]);
     const back = await readAnnotatedPdf(out);
-    expect(back.elements.map((e) => e.id)).toEqual(['pen1']);
-    // the text box stays in what pdf.js renders
-    expect(await annotationsOf(back.clean!)).toEqual([['/FreeText'], []]);
+    expect(byId(back.elements)).toEqual(byId(all));
+  });
+
+  it('writes formatted text boxes with an appearance other PDF viewers show', async () => {
+    const original = await samplePdf();
+    const { pages } = await readAnnotatedPdf(original);
+    const slot = pdfLayout(pages).slots[1];
+    const text: TextElement = {
+      id: 'tb1',
+      type: 'text',
+      x: slot.x + 80,
+      y: slot.y + 120,
+      w: 240,
+      z: 5,
+      updatedAt: 2000,
+      doc: {
+        type: 'doc',
+        content: [
+          { type: 'heading', attrs: { level: 1 }, content: [{ type: 'text', text: 'Überschrift' }] },
+          {
+            type: 'paragraph',
+            content: [
+              { type: 'text', text: 'fett ', marks: [{ type: 'bold' }] },
+              { type: 'text', text: 'rot', marks: [{ type: 'textStyle', attrs: { color: '#C00000', fontSize: '14pt' } }] },
+            ],
+          },
+          { type: 'bulletList', content: [{ type: 'listItem', content: [{ type: 'paragraph', content: [{ type: 'text', text: 'Punkt α' }] }] }] },
+        ],
+      },
+    };
+    const out = await writeAnnotatedPdf(original, pages, { elements: { tb1: text }, tombstones: {} }, { measured: new Map([['tb1', { w: 240, h: 90 }]]) });
+    expect(await annotationsOf(out)).toEqual([[], ['/FreeText']]);
+    const doc = await PDFDocument.load(out);
+    const annot = doc.context.lookup(doc.getPages()[1].node.lookup(PDFName.of('Annots'), PDFArray).get(0), PDFDict);
+    expect(annot.lookup(PDFName.of('Contents'))?.toString()).toBeTruthy();
+    const back = await readAnnotatedPdf(out);
+    expect(back.elements).toEqual([text]);
   });
 
   it('handles rotated pages', async () => {

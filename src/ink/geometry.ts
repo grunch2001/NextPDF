@@ -1,4 +1,4 @@
-import type { InkElement } from '../model/types';
+import type { InkElement, PageElement } from '../model/types';
 import { newId, now } from '../model/util';
 import { directRadius } from './direct';
 
@@ -211,11 +211,12 @@ export function eraseFromStroke(el: InkElement, x: number, y: number, r: number)
 
 const round1 = (n: number) => Math.round(n * 10) / 10;
 
-export function translateElement(el: InkElement, dx: number, dy: number): InkElement {
+export function translateElement<T extends PageElement>(el: T, dx: number, dy: number): T {
+  if (el.type === 'text') return { ...el, x: round1(el.x + dx), y: round1(el.y + dy) };
   const pts = el.pts.slice();
   for (let i = 0; i < pts.length; i += 3) {
     pts[i] = round1(pts[i] + dx);
     pts[i + 1] = round1(pts[i + 1] + dy);
   }
-  return { ...el, pts };
+  return { ...el, pts } as T;
 }

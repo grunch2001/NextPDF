@@ -61,3 +61,24 @@ export function hsvToHex({ h, s, v }: HSV): string {
   };
   return ('#' + f(5) + f(3) + f(1)).toUpperCase();
 }
+
+/** Font colours of text boxes (as in NextNote). */
+export const TEXT_COLORS = [
+  '#000000',
+  '#404040',
+  '#7F7F7F',
+  '#FFFFFF',
+  '#C00000',
+  '#FF0000',
+  '#FFC000',
+  '#FFFF00',
+  '#92D050',
+  '#00B050',
+  '#00B0F0',
+  '#0070C0',
+  '#002060',
+  '#7030A0',
+];
+
+/** Text highlight colours of text boxes (as in NextNote). */
+export const HIGHLIGHT_COLORS = ['#FFFF00', '#00FF00', '#00FFFF', '#FF00FF', '#FFC000', '#FF8080', '#B4C7E7', '#D9D9D9'];

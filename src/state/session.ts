@@ -5,7 +5,7 @@ import { platform, ReadOnlyError, type FileRef } from '../platform';
 import { PdfAccessError, pruneTombstones, readAnnotatedPdf, writeAnnotatedPdf, type ReadResult } from '../pdf/annotate';
 import { pdfjsPageBoxes } from '../pdf/pdfjs';
 import { relayout, sameLayout } from '../pdf/layout';
-import { docActions, onDocChange, useDoc } from './doc';
+import { docActions, draftTexts, measured, onDocChange, useDoc } from './doc';
 import { movePdfPosition } from '../ui/pdfPosition';
 import { mergeStrokes } from '../model/merge';
 
@@ -151,7 +151,18 @@ async function takeOverExternal(file: FileRef, bytes: Uint8Array, newStamp: stri
   useSession.setState((s) => ({ pages, renderBytes: clean, version: s.version + 1 }));
 }
 
-/** Writes the strokes into the file now (if anything changed). */
+/** The annotations as they go into the file: without text boxes nothing was typed into yet. */
+function annotations() {
+  const doc = useDoc.getState();
+  let elements = doc.elements;
+  if (draftTexts.size) {
+    elements = { ...elements };
+    for (const id of draftTexts) delete elements[id];
+  }
+  return { elements, tombstones: pruneTombstones(doc.tombstones, now()), baseId };
+}
+
+/** Writes the annotations into the file now (if anything changed). */
 export async function saveNow(): Promise<void> {
   if (timer) {
     clearTimeout(timer);
@@ -173,13 +184,8 @@ export async function saveNow(): Promise<void> {
         const r = await platform.read(file);
         await takeOverExternal(file, r.bytes, r.stamp);
       }
-      const doc = useDoc.getState();
       baseId ??= newId();
-      const bytes = await writeAnnotatedPdf(clean as Uint8Array, storedPages, {
-        elements: doc.elements,
-        tombstones: pruneTombstones(doc.tombstones, now()),
-        baseId,
-      });
+      const bytes = await writeAnnotatedPdf(clean as Uint8Array, storedPages, annotations(), { measured });
       if (useSession.getState().file?.key !== file.key) return;
       const r = await platform.write(file, bytes);
       stamp = r.stamp;
@@ -213,9 +219,8 @@ export async function saveAs(): Promise<boolean> {
   if (!target) return false;
   while (saving) await saving;
   try {
-    const doc = useDoc.getState();
     baseId ??= newId();
-    const bytes = await writeAnnotatedPdf(clean, storedPages, { elements: doc.elements, tombstones: pruneTombstones(doc.tombstones, now()), baseId });
+    const bytes = await writeAnnotatedPdf(clean, storedPages, annotations(), { measured });
     const r = await platform.write(target, bytes);
     movePdfPosition(s.file.key, target.key);
     stamp = r.stamp;

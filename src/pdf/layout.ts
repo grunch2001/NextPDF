@@ -1,9 +1,9 @@
-import type { InkElement, PdfPageBox } from '../model/types';
+import type { PageElement, PdfPageBox } from '../model/types';
 import { translateElement } from '../ink/geometry';
 
 /**
  * The pages of a PDF are shown stacked from top to bottom with a margin around and between them
- * (the same layout as in NextNote). Strokes use the coordinates of this stack; in the PDF file
+ * (the same layout as in NextNote). Strokes and text boxes use the coordinates of this stack; in the PDF file
  * each stroke belongs to the page it starts on and is stored relative to that page.
  */
 export const PDF_MARGIN = 24;
@@ -42,21 +42,21 @@ export function pageIndexAt(slots: PageSlot[], y: number): number {
   return slots.length - 1;
 }
 
-/** The page a stroke belongs to: the one it starts on. */
-export function elementPage(el: InkElement, slots: PageSlot[]): number {
-  return pageIndexAt(slots, el.pts[1] ?? 0);
+/** The page an element belongs to: where a stroke starts, where the top left corner of a text box is. */
+export function elementPage(el: PageElement, slots: PageSlot[]): number {
+  return pageIndexAt(slots, el.type === 'ink' ? (el.pts[1] ?? 0) : el.y);
 }
 
-export function toPageLocal(el: InkElement, slot: PageSlot): InkElement {
+export function toPageLocal<T extends PageElement>(el: T, slot: PageSlot): T {
   return translateElement(el, -slot.x, -slot.y);
 }
 
-export function fromPageLocal(el: InkElement, slot: PageSlot): InkElement {
+export function fromPageLocal<T extends PageElement>(el: T, slot: PageSlot): T {
   return translateElement(el, slot.x, slot.y);
 }
 
 /** Moves strokes from one layout to another (e.g. after the PDF got pages of a different size). */
-export function relayout(elements: InkElement[], from: PdfPageBox[], to: PdfPageBox[]): InkElement[] {
+export function relayout<T extends PageElement>(elements: T[], from: PdfPageBox[], to: PdfPageBox[]): T[] {
   const a = pdfLayout(from).slots;
   const b = pdfLayout(to).slots;
   if (!a.length || !b.length) return elements;

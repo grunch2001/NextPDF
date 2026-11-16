@@ -1,5 +1,7 @@
 import { useState, type ReactNode } from 'react';
-import { Check, Eraser, FolderOpen, Hand, LoaderCircle, Menu, Maximize2, Minus, Plus, Redo2, Save, Undo2, X } from 'lucide-react';
+import { Check, Eraser, FolderOpen, Hand, LoaderCircle, Menu, Maximize2, Minus, Plus, Redo2, Save, Type, Undo2, X } from 'lucide-react';
+import { useEditorState } from '@tiptap/react';
+import { getActiveEditor, lastInputKind, useActiveEditor } from '../editor/active';
 import { HIGHLIGHTER_INK_COLORS, INK_COLORS } from '../model/colors';
 import { docActions, useDoc } from '../state/doc';
 import { saveNow, useSession } from '../state/session';
@@ -230,6 +232,35 @@ function MainMenu() {
   );
 }
 
+/** Undo/redo: in the text box after typing (the editor's own history), otherwise the annotations'. */
+function doUndo() {
+  const ed = getActiveEditor();
+  if (ed && lastInputKind === 'text' && ed.can().undo()) ed.chain().focus().undo().run();
+  else docActions.undo();
+}
+
+function doRedo() {
+  const ed = getActiveEditor();
+  if (ed && lastInputKind === 'text' && ed.can().redo()) ed.chain().focus().redo().run();
+  else docActions.redo();
+}
+
+function UndoRedo() {
+  const canUndo = useDoc((s) => s.undoStack.length > 0);
+  const canRedo = useDoc((s) => s.redoStack.length > 0);
+  const editor = useActiveEditor();
+  const ed = useEditorState({
+    editor,
+    selector: ({ editor: e }) => ({ undo: e?.can().undo() ?? false, redo: e?.can().redo() ?? false }),
+  });
+  return (
+    <>
+      <TButton icon={<Undo2 size={20} />} title="Rückgängig (Strg+Z)" disabled={!canUndo && !ed?.undo} onClick={doUndo} />
+      <TButton icon={<Redo2 size={20} />} title="Wiederholen (Strg+Y)" disabled={!canRedo && !ed?.redo} onClick={doRedo} />
+    </>
+  );
+}
+
 function SaveStatus() {
   const save = useSession((s) => s.save);
   const locked = useSession((s) => s.locked);
@@ -262,8 +293,6 @@ export function Toolbar() {
   const file = useSession((s) => s.file);
   const open = useSession((s) => s.status === 'open');
   const locked = useSession((s) => !!s.locked);
-  const canUndo = useDoc((s) => s.undoStack.length > 0);
-  const canRedo = useDoc((s) => s.redoStack.length > 0);
   const tool = ui.tool;
   const inkDisabled = !open || locked;
   return (
@@ -306,9 +335,11 @@ export function Toolbar() {
             />
           ))}
           {!inkDisabled && <EraserButton />}
+          {!inkDisabled && (
+            <TButton icon={<Type size={20} />} title="Text: auf die Seite tippen, um ein Textfeld einzufügen" active={tool === 'text'} onClick={() => ui.setTool('text')} />
+          )}
           <div className="tb-sep" />
-          <TButton icon={<Undo2 size={20} />} title="Rückgängig (Strg+Z)" disabled={!canUndo} onClick={() => docActions.undo()} />
-          <TButton icon={<Redo2 size={20} />} title="Wiederholen (Strg+Y)" disabled={!canRedo} onClick={() => docActions.redo()} />
+          <UndoRedo />
         </div>
       )}
       {open && (

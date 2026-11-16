@@ -27,7 +27,9 @@ export const InkLayer = memo(function InkLayer({ width, height }: { width: numbe
   const elements = useDoc((s) => s.elements);
   const strokes = useMemo(
     () =>
-      Object.values(elements).sort((a, b) => (a.tool === 'highlighter' ? 0 : 1) - (b.tool === 'highlighter' ? 0 : 1) || a.z - b.z),
+      Object.values(elements)
+        .filter((e): e is InkElement => e.type === 'ink')
+        .sort((a, b) => (a.tool === 'highlighter' ? 0 : 1) - (b.tool === 'highlighter' ? 0 : 1) || a.z - b.z),
     [elements],
   );
   return (

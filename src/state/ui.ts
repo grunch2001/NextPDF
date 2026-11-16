@@ -1,8 +1,11 @@
 import { create } from 'zustand';
 import { persist } from 'zustand/middleware';
 
-/** 'hand': scroll and zoom only (the S Pen still draws if "Stift zeichnet immer" is on). */
-export type Tool = 'hand' | 'pen' | 'highlighter' | 'eraser';
+/**
+ * 'hand': scroll and zoom only (the S Pen still draws if "Stift zeichnet immer" is on).
+ * 'text': a tap on a page puts a text box there.
+ */
+export type Tool = 'hand' | 'pen' | 'highlighter' | 'eraser' | 'text';
 
 export interface PenPreset {
   color: string;

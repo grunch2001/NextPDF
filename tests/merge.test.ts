@@ -10,7 +10,7 @@ describe('merging with a file another app changed', () => {
     const remote = { elements: { b: stroke('b', 20, '#00ff00'), c: stroke('c', 15) }, tombstones: {} };
     const m = mergeStrokes(local, remote);
     expect(Object.keys(m.elements).sort()).toEqual(['a', 'b', 'c']);
-    expect(m.elements.b.color).toBe('#ff0000');
+    expect((m.elements.b as InkElement).color).toBe('#ff0000');
   });
 
   it('does not bring back what one side deleted later', () => {

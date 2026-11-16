@@ -7,6 +7,7 @@ import { confirmLoss, fileActions } from './ui/fileActions';
 import { SaveBanner } from './ui/SaveBanner';
 import { StartScreen } from './ui/StartScreen';
 import { Toolbar } from './ui/Toolbar';
+import { TextBarSlot } from './ui/TextBar';
 import { Toasts } from './ui/Toasts';
 import { useApplyTheme } from './ui/theme';
 import { Viewer } from './ui/Viewer';
@@ -121,6 +122,7 @@ export function App() {
   return (
     <div className="app">
       <Toolbar />
+      <TextBarSlot />
       <SaveBanner />
       <main className="main">
         {status === 'open' && <Viewer />}

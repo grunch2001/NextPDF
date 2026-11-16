@@ -3,6 +3,7 @@ import type { ID, InkElement } from '../model/types';
 import { newId, now } from '../model/util';
 import { platform } from '../platform';
 import { docActions, useDoc } from '../state/doc';
+import { blurEditor, editorsById } from '../editor/active';
 import { useSettings } from '../state/settings';
 import { INK_TOOLS, MAX_ZOOM, MIN_ZOOM, useUI, type Tool } from '../state/ui';
 import { eraseFromStroke, strokeHit } from './geometry';
@@ -18,6 +19,8 @@ export interface ControllerDeps {
   docKey(): string | null;
   /** False while strokes cannot be saved into the file (e.g. password protected): the pen only scrolls. */
   canDraw(): boolean;
+  /** Puts a new text box at this page point. */
+  createTextAt(x: number, y: number): void;
 }
 
 type DrawGesture = {
@@ -52,12 +55,25 @@ type EraseGesture = {
   pending: Record<ID, InkElement | null>;
 };
 
-type Gesture = DrawGesture | EraseGesture | { kind: 'mpan'; pointerId: number; lx: number; ly: number };
+type Gesture =
+  | DrawGesture
+  | EraseGesture
+  /** Mouse dragging the page (hand tool); a click without moving acts as a tap. */
+  | { kind: 'mpan'; pointerId: number; lx: number; ly: number; sx: number; sy: number }
+  /** Mouse or pen with the text tool: a tap puts a text box there. */
+  | { kind: 'tap'; pointerId: number; sx: number; sy: number };
 
 interface TouchPt {
   x: number;
   y: number;
+  sx: number;
+  sy: number;
+  t0: number;
 }
+
+/** A finger or pen moving less than this (CSS px) and lifting soon is a tap. */
+const TAP_SLOP = 8;
+const TAP_MS = 600;
 
 const PALM_MS = 700;
 /** Chrome predicts up to 25 ms ahead, which overshoots in curves and snaps back; use only the near future. */
@@ -80,6 +96,9 @@ const PAN_SPEED_WINDOW_MS = 80;
 
 const clampZoom = (z: number) => Math.round(Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z)) * 100) / 100;
 const isOwnPointer = (t: Element) => !!t.closest('[data-own-pointer], button, a[href], input, select');
+/** Inside the text box being edited: the browser places the caret and selects text. */
+const inFocusedText = (t: Element) => !!t.closest('.ProseMirror-focused');
+const inText = (t: Element) => !!t.closest('.text-container');
 
 /**
  * Pointer input on the PDF: pen, highlighter and eraser; scrolling and zooming with fingers,
@@ -90,6 +109,8 @@ export class CanvasController {
   private gesture: Gesture | null = null;
   private touches = new Map<number, TouchPt>();
   private touchMode: 'idle' | 'pan' | 'pinch' = 'idle';
+  /** The fingers zoomed since the first one came down (then lifting is no tap). */
+  private wasPinch = false;
   private pinch0: { dist: number; zoom: number; px: number; py: number } | null = null;
   private lastPan = { x: 0, y: 0, t: 0 };
   /** Recent finger positions while panning (event time), for the speed when the finger lifts. */
@@ -205,6 +226,8 @@ export class CanvasController {
     };
     // where onDown leaves the pen to the element
     this.d.scroller.querySelectorAll('[data-own-pointer], button, a[href]').forEach(skip);
+    // with "pen always draws" the pen writes into the text box being edited instead
+    if (auto) this.d.scroller.querySelectorAll('.ProseMirror-focused').forEach(skip);
     // anything above the page (scroll bar, zoom badge, save state) gets the pointer, not the page
     this.d.scroller.parentElement?.querySelectorAll(':scope > :not(.page-scroller, canvas)').forEach(skip);
     document.querySelectorAll('.toasts > *').forEach(skip);
@@ -270,7 +293,14 @@ export class CanvasController {
     if (!this.d.canDraw()) {
       // nothing can be drawn
     } else if (isPen && ((e.buttons & 32) !== 0 || e.button === 5 || (st.penButtonErases && (e.buttons & 2) !== 0))) tool = 'eraser';
-    else if (isPen && tool === 'hand' && st.penAlwaysDraws) tool = 'pen-auto';
+    else if (isPen && tool === 'hand' && st.penAlwaysDraws && !inFocusedText(target)) tool = 'pen-auto';
+
+    // text boxes: in the one being edited the browser handles everything (caret, selection);
+    // mouse and pen click into the others directly
+    if (tool === 'hand' || tool === 'text') {
+      if (inFocusedText(target)) return;
+      if (!isTouch && inText(target)) return;
+    }
 
     if (isTouch && !(INK_TOOLS.has(tool as Tool) && st.drawWithFinger)) {
       this.touchDown(e);
@@ -281,7 +311,7 @@ export class CanvasController {
       e.preventDefault();
       this.capture(e);
       this.stopInertia();
-      this.gesture = { kind: 'mpan', pointerId: e.pointerId, lx: e.clientX, ly: e.clientY };
+      this.gesture = { kind: 'mpan', pointerId: e.pointerId, lx: e.clientX, ly: e.clientY, sx: e.clientX, sy: e.clientY };
       return;
     }
     if (e.pointerType === 'mouse' && e.button !== 0) return;
@@ -297,11 +327,44 @@ export class CanvasController {
       case 'eraser':
         this.startErase(e);
         return;
+      case 'text':
+        if (isPen) {
+          // the pen taps like a mouse click, and scrolls when it moves
+          this.touchDown(e);
+          return;
+        }
+        e.preventDefault();
+        this.capture(e);
+        this.gesture = { kind: 'tap', pointerId: e.pointerId, sx: e.clientX, sy: e.clientY };
+        return;
       case 'hand':
         // pen without "always draws": scroll like with a finger
         if (isPen) this.touchDown(e);
         return;
     }
+  }
+
+  /**
+   * A tap (finger, pen, or a click) that did not draw: into a text box it places the caret there,
+   * on the page it puts a new text box there (text tool) or ends editing.
+   */
+  private tapAt(cx: number, cy: number) {
+    for (const el of document.elementsFromPoint(cx, cy)) {
+      const tc = el.closest<HTMLElement>('.text-container');
+      if (tc?.dataset.el) {
+        const ed = editorsById.get(tc.dataset.el);
+        if (ed) {
+          const pos = ed.view.posAtCoords({ left: cx, top: cy });
+          ed.chain().focus().setTextSelection(pos?.pos ?? ed.state.doc.content.size).run();
+          return;
+        }
+      }
+      if (el === this.d.page) break;
+    }
+    if (useUI.getState().tool === 'text' && this.d.canDraw()) {
+      const p = this.toPage(cx, cy);
+      this.d.createTextAt(p.x, p.y);
+    } else blurEditor();
   }
 
   private capture(e: PointerEvent) {
@@ -353,7 +416,8 @@ export class CanvasController {
     const ui = useUI.getState();
     const p = this.toPage(e.clientX, e.clientY);
     docActions.beginBatch();
-    const live = new Map<ID, InkElement>(Object.entries(useDoc.getState().elements));
+    const live = new Map<ID, InkElement>();
+    for (const el of Object.values(useDoc.getState().elements)) if (el.type === 'ink') live.set(el.id, el);
     this.gesture = { kind: 'erase', pointerId: e.pointerId, x: p.x, y: p.y, r: ui.eraserSize / 2 / this.zoom, mode: ui.eraserMode, live, pending: {} };
     this.eraseAt(p.x, p.y, p.x, p.y);
     this.scheduleRender();
@@ -498,6 +562,10 @@ export class CanvasController {
         docActions.endBatch();
         break;
       case 'mpan':
+        if (Math.hypot(e.clientX - g.sx, e.clientY - g.sy) < 4) this.tapAt(e.clientX, e.clientY);
+        break;
+      case 'tap':
+        if (Math.hypot(e.clientX - g.sx, e.clientY - g.sy) < TAP_SLOP) this.tapAt(e.clientX, e.clientY);
         break;
     }
     this.scheduleRender();
@@ -511,6 +579,7 @@ export class CanvasController {
     if (g.tapIsNoStroke && moved < 6 && extent < 6 && e.timeStamp - g.t0 < 450) {
       if (g.native) nativeInk.reject(g.sx, g.sy);
       this.clearCanvas();
+      this.tapAt(g.sx, g.sy);
       return;
     }
     if (g.native) {
@@ -617,9 +686,10 @@ export class CanvasController {
     this.stopInertia();
     e.preventDefault();
     this.capture(e);
-    this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    this.touches.set(e.pointerId, { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, t0: performance.now() });
     if (this.touches.size === 1) {
       this.touchMode = 'pan';
+      this.wasPinch = false;
       this.lastPan = { x: e.clientX, y: e.clientY, t: performance.now() };
       this.panSamples = [];
     } else if (this.touches.size === 2) {
@@ -627,6 +697,7 @@ export class CanvasController {
       const p = this.toPage((a.x + b.x) / 2, (a.y + b.y) / 2);
       this.pinch0 = { dist: Math.max(10, Math.hypot(a.x - b.x, a.y - b.y)), zoom: this.zoom, px: p.x, py: p.y };
       this.touchMode = 'pinch';
+      this.wasPinch = true;
     }
   }
 
@@ -655,7 +726,14 @@ export class CanvasController {
   }
 
   private touchUp(e: PointerEvent) {
+    const t = this.touches.get(e.pointerId);
     this.touches.delete(e.pointerId);
+    if (t && this.touchMode === 'pan' && this.touches.size === 0 && !this.wasPinch && Math.hypot(t.x - t.sx, t.y - t.sy) < TAP_SLOP && performance.now() - t.t0 < TAP_MS) {
+      this.touchMode = 'idle';
+      this.flushPan();
+      this.tapAt(e.clientX, e.clientY);
+      return;
+    }
     if (this.touchMode === 'pinch') {
       if (this.touches.size < 2) this.endPinch();
       if (this.touches.size === 1) {

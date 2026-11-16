@@ -7,6 +7,9 @@ Nextcloud-Ordner, lädt der Nextcloud-Client bzw. die Nextcloud-App sie hoch; Ne
 ## Funktionen
 
 - Stift (4 Farben/Stärken frei wählbar), Textmarker (3), Radierer (ganze Striche oder punktgenau), Rückgängig/Wiederholen
+- **Textfelder**: mit dem Text-Werkzeug auf die Seite tippen; formatieren wie im Reiter „Start“ von NextNote
+  (Schriftart und -grad, fett/kursiv/unterstrichen/durchgestrichen, tief-/hochgestellt, Hervorhebungs- und Schriftfarbe,
+  Aufzählung/Nummerierung/Einzug, Ausrichtung, Formatvorlagen). Verschieben am Griff oben, Breite am rechten Rand
 - S Pen: zeichnet mit sehr geringer Verzögerung über einer nativen Ebene (Android 10+), Seitentaste radiert,
   „S Pen zeichnet immer“ (auch mit dem Hand-Werkzeug), Handballen-Erkennung
 - Blättern und Zoomen mit Fingern, Mausrad (Strg+Rad), Touchpad; Schieberegler am rechten Rand mit Seitenanzeige
@@ -26,11 +29,13 @@ Nextcloud-Ordner, lädt der Nextcloud-Client bzw. die Nextcloud-App sie hoch; Ne
 
 ## Format der Anmerkungen
 
-Striche werden als normale PDF-Ink-Annotationen mit Darstellungsstrom geschrieben – jedes PDF-Programm zeigt sie.
-Zusätzlich trägt jede Annotation den Strich als JSON (Schlüssel `/NextNote`), damit er unverändert (Druck, exakte Punkte)
-zurückgelesen werden kann. Das Format ist das von **NextNote**: Eine PDF, die in NextNote beschriftet wurde, lässt sich
-in NextPDF weiter bearbeiten und umgekehrt. NextNotes Textfelder und Bilder bleiben unangetastet in der Datei
-(NextPDF zeigt sie über pdf.js an), ebenso Anmerkungen anderer Programme. Gelöschte Striche werden als „Tombstones“
+Striche und Textfelder werden als normale PDF-Annotationen (Ink, FreeText) mit Darstellungsstrom geschrieben – jedes
+PDF-Programm zeigt sie (Textfelder mit den PDF-Standardschriften, also nah am, aber nicht exakt wie das Original).
+Zusätzlich trägt jede Annotation das Element als JSON (Schlüssel `/NextNote`), damit es unverändert (Druck, exakte Punkte,
+formatierter Text) zurückgelesen werden kann. Das Format ist das von **NextNote**: Eine PDF, die in NextNote beschriftet
+wurde, lässt sich in NextPDF weiter bearbeiten und umgekehrt – auch die Textfelder (Tags, Aufgabenlisten und Tabellen aus
+NextNote bleiben dabei erhalten). NextNotes Bilder bleiben unangetastet in der Datei (NextPDF zeigt sie über pdf.js an),
+ebenso Anmerkungen anderer Programme. Gelöschte Striche werden als „Tombstones“
 in der Datei vermerkt, damit NextNote sie beim Abgleich nicht zurückholt.
 
 ## Entwicklung
@@ -57,10 +62,13 @@ laufende Instanz, Schließen mit ungespeicherten Strichen).
 
 | Pfad | Inhalt |
 | --- | --- |
-| `src/pdf/annotate.ts` | Striche aus der PDF lesen / in die PDF schreiben (pdf-lib) |
+| `src/pdf/annotate.ts` | Striche und Textfelder aus der PDF lesen / in die PDF schreiben (pdf-lib) |
+| `src/pdf/textLayout.ts` | Textfeld → Darstellung im PDF (Zeilenumbruch, Standardschriften; wie in NextNote) |
+| `src/editor/` | Texteditor der Textfelder (TipTap), Schriften |
 | `src/pdf/layout.ts` | Seiten untereinander, Umrechnung Bildschirm ↔ PDF-Koordinaten (inkl. Drehung) |
 | `src/state/session.ts` | Offene Datei: Öffnen, automatisches Speichern, fremde Änderungen, „Speichern unter“, zuletzt geöffnet |
-| `src/state/doc.ts` | Striche und Rückgängig-Verlauf |
+| `src/state/doc.ts` | Striche, Textfelder und Rückgängig-Verlauf |
+| `src/ui/TextBox.tsx`, `src/ui/TextBar.tsx` | Textfeld auf der Seite, Formatierungsleiste |
 | `src/ink/` | Eingabe (Stift, Radierer, Scrollen, Zoomen), Strichgeometrie, native Tintenebene |
 | `src/platform/` | Dateizugriff je Plattform: Windows (Pfad), Android (content://-URI), Browser |
 | `electron/` | Windows: Fenster, Dateizuordnung/Einzelinstanz, Lesen/Schreiben (atomar über `~*.tmp`) |

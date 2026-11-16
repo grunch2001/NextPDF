@@ -1,19 +1,57 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { CanvasController } from '../ink/controller';
-import { pageIndexAt, pdfLayout } from '../pdf/layout';
-import { docActions } from '../state/doc';
+import { editorsById, setLastInputKind } from '../editor/active';
+import type { ID, TextElement } from '../model/types';
+import { newId, now } from '../model/util';
+import { pageIndexAt, pdfLayout, type PdfLayout } from '../pdf/layout';
+import { docActions, draftTexts, useDoc } from '../state/doc';
 import { saveNow, useSession } from '../state/session';
 import { useUI } from '../state/ui';
 import { InkLayer } from './InkLayer';
 import { PdfPages } from './PdfPages';
 import { PdfScrollbar } from './PdfScrollbar';
+import { TextBox } from './TextBox';
 import { loadPdfPosition, savePdfPosition } from './pdfPosition';
 
 /** Used by the toolbar: zoom keeping the middle of the view in place. */
 export const viewerApi = {
   zoomTo: (_z: number) => {},
   fitWidth: () => {},
+  /** A new text box in the middle of the view (the text bar used without one). */
+  createTextInView: (): ID | null => null,
 };
+
+/**
+ * Puts a new, empty text box at page point (x, y) (the caret where the pointer was) and focuses it.
+ * Null if the point is not on a page.
+ */
+function createTextAt(layout: PdfLayout | null, x: number, y: number): ID | null {
+  const slot = layout?.slots.find((s) => x >= s.x - 4 && x <= s.x + s.w + 4 && y >= s.y - 4 && y <= s.y + s.h + 4);
+  if (!slot || useSession.getState().locked) return null;
+  // other boxes nothing was typed into go
+  const { elements } = useDoc.getState();
+  const empties = [...draftTexts].filter((id) => elements[id]);
+  if (empties.length) docActions.remove(empties, false);
+  const ts = now();
+  const el: TextElement = {
+    id: newId(),
+    type: 'text',
+    x: Math.round(Math.min(Math.max(slot.x, x - 6), slot.x + slot.w - 48)),
+    y: Math.round(Math.min(Math.max(slot.y, y - 14), slot.y + slot.h - 24)),
+    w: null,
+    z: ts,
+    updatedAt: ts,
+    doc: { type: 'doc', content: [{ type: 'paragraph' }] },
+  };
+  draftTexts.add(el.id);
+  flushSync(() => docActions.add([el], false));
+  const ed = editorsById.get(el.id);
+  if (ed) ed.commands.focus('end');
+  else docActions.requestFocus({ id: el.id });
+  setLastInputKind('text');
+  return el.id;
+}
 
 /** The zoom at which the pages fill the width of the view (rounded down: no horizontal scroll bar). */
 const fitZoom = (scroller: HTMLElement, width: number) => Math.floor(((scroller.clientWidth - 2) / width) * 100) / 100;
@@ -40,8 +78,15 @@ export function Viewer() {
     const s = scrollerRef.current;
     if (!s) return;
     setScroller(s);
+    // the text bar comes and goes above the view: the pages stay where they are on screen
+    let top = s.getBoundingClientRect().top;
     // outer size incl. scrollbars, so the value does not change when they appear
-    const ro = new ResizeObserver(() => setView({ w: s.offsetWidth, h: s.offsetHeight }));
+    const ro = new ResizeObserver(() => {
+      const t = s.getBoundingClientRect().top;
+      if (t !== top) s.scrollTop += t - top;
+      top = t;
+      setView({ w: s.offsetWidth, h: s.offsetHeight });
+    });
     ro.observe(s);
     setView({ w: s.offsetWidth, h: s.offsetHeight });
     return () => ro.disconnect();
@@ -53,18 +98,34 @@ export function Viewer() {
     const page = pageRef.current;
     const canvas = canvasRef.current;
     if (!scroller || !page || !canvas) return;
-    const c = new CanvasController({ scroller, page, canvas, docKey: () => keyRef.current, canDraw: () => !useSession.getState().locked });
+    const c = new CanvasController({
+      scroller,
+      page,
+      canvas,
+      docKey: () => keyRef.current,
+      canDraw: () => !useSession.getState().locked,
+      createTextAt: (x, y) => createTextAt(layoutRef.current, x, y),
+    });
     controllerRef.current = c;
     viewerApi.zoomTo = (z) => c.zoomCentered(z);
     viewerApi.fitWidth = () => {
       const l = layoutRef.current;
       if (l) c.zoomCentered(fitZoom(scroller, l.width));
     };
+    viewerApi.createTextInView = () => {
+      const l = layoutRef.current;
+      if (!l) return null;
+      const r = scroller.getBoundingClientRect();
+      const p = c.toPage(r.left + r.width / 2, r.top + r.height / 3);
+      const slot = l.slots[pageIndexAt(l.slots, p.y)];
+      return createTextAt(l, Math.min(Math.max(p.x, slot.x + 40), slot.x + slot.w - 200), Math.min(Math.max(p.y, slot.y + 40), slot.y + slot.h - 40));
+    };
     return () => {
       c.destroy();
       controllerRef.current = null;
       viewerApi.zoomTo = () => {};
       viewerApi.fitWidth = () => {};
+      viewerApi.createTextInView = () => null;
     };
   }, []);
   const layoutRef = useRef(layout);
@@ -78,8 +139,8 @@ export function Viewer() {
   // keyboard
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const t = e.target as Element | null;
-      if (t?.closest?.('input, textarea, select') || document.querySelector('.dialog-backdrop')) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest?.('input, textarea, select') || t?.isContentEditable || document.querySelector('.dialog-backdrop')) return;
       const mod = e.ctrlKey || e.metaKey;
       const k = e.key.toLowerCase();
       if (mod && !e.shiftKey && k === 'z') {
@@ -153,6 +214,9 @@ export function Viewer() {
     };
   }, [key, layout]);
 
+  const elements = useDoc((s) => s.elements);
+  const texts = useMemo(() => Object.values(elements).filter((e): e is TextElement => e.type === 'text').sort((a, b) => a.z - b.z), [elements]);
+  const locked = useSession((s) => !!s.locked);
   const width = layout?.width ?? 0;
   const height = layout?.height ?? 0;
   // narrower than the view: in the middle
@@ -164,6 +228,7 @@ export function Viewer() {
         <div className="page-sizer" style={{ width: left + width * zoom, height: height * zoom }}>
           <div ref={pageRef} className="page" style={{ left, width, height, transform: `scale(${zoom})` }}>
             {layout && data && <PdfPages data={data} version={version} slots={layout.slots} zoom={zoom} scroller={scroller} />}
+            {layout && texts.map((el) => <TextBox key={el.id} el={el} readOnly={locked} />)}
             {layout && <InkLayer width={Math.ceil(width)} height={Math.ceil(height)} />}
           </div>
         </div>

@@ -1,17 +1,21 @@
-import type { PDFDocument, PDFObject, PDFPage, PDFRef as PDFRefT, PDFDict as PDFDictT } from '@cantoo/pdf-lib';
-import type { ID, InkElement, PdfPageBox } from '../model/types';
+import type { PDFDocument, PDFFont, PDFObject, PDFPage, PDFRef as PDFRefT, PDFDict as PDFDictT } from '@cantoo/pdf-lib';
+import type { ID, InkElement, PageElement, PdfPageBox, TextElement } from '../model/types';
+import { docToText, paragraphDoc } from '../model/text';
+import { DEFAULT_FONT, DEFAULT_FONT_SIZE } from '../editor/extensions';
 import { decodeUtf8, encodeUtf8 } from '../model/util';
 import { axesPolylines, strokeBounds, strokeRuns } from '../ink/geometry';
 import { DIRECT_TOLERANCE, directShapes } from '../ink/direct';
 import { freehandOutline, HIGHLIGHTER_OPACITY } from '../ink/render';
+import { layoutText, type FontRef, type Measurer, type RGB as TextRGB, type TextOp } from './textLayout';
 import { applyMatrix, displayToUser, elementPage, fromPageLocal, invertMatrix, pdfLayout, PX_PER_PT, relayout, sameLayout, toPageLocal, type Matrix } from './layout';
 
 /**
- * Strokes are stored in the PDF as standard Ink annotations with an appearance stream, so every
- * PDF viewer shows them. Each one also carries the original stroke as JSON (key /NextNote), so it
- * can be read back unchanged (pressure, exact points). The format is NextNote's: a PDF annotated
- * in NextNote can be edited here and the other way round. NextNote's text boxes and pictures are
- * left in the file as they are (pdf.js shows them), like the annotations of other apps.
+ * Strokes and text boxes are stored in the PDF as standard Ink and FreeText annotations with an
+ * appearance stream, so every PDF viewer shows them. Each one also carries the original element as
+ * JSON (key /NextNote), so it can be read back unchanged (pressure, exact points, formatted text).
+ * The format is NextNote's: a PDF annotated in NextNote can be edited here and the other way round.
+ * NextNote's pictures are left in the file as they are (pdf.js shows them), like the annotations
+ * of other apps.
  */
 
 type PdfLib = typeof import('@cantoo/pdf-lib');
@@ -32,8 +36,8 @@ export interface ReadResult {
   /** The file without the strokes, null if it had none (then the original is that file). */
   clean: Uint8Array | null;
   pages: PdfPageBox[];
-  /** Strokes in the coordinates of the stacked page layout (see layout.ts). */
-  elements: InkElement[];
+  /** Strokes and text boxes in the coordinates of the stacked page layout (see layout.ts). */
+  elements: PageElement[];
   tombstones: Record<ID, number>;
   /** Identifies the file without annotations (NextNote uses it to keep its copy when only annotations changed). */
   baseId: string | null;
@@ -165,7 +169,7 @@ export async function readAnnotatedPdf(bytes: Uint8Array): Promise<ReadResult> {
   const pages = doc.getPages();
   const infos = pages.map(pageInfo);
   const slots = pdfLayout(infos.map((i) => i.box)).slots;
-  const elements: InkElement[] = [];
+  const elements: PageElement[] = [];
   const garbage = new Set<PDFRefT>();
   let changed = false;
 
@@ -221,7 +225,7 @@ export async function readAnnotatedPdf(bytes: Uint8Array): Promise<ReadResult> {
 
 interface StoredData {
   v: number;
-  el: InkElement;
+  el: PageElement;
   /** /Rect at the time of writing: if another app moved the annotation, the stroke follows. */
   rect?: number[];
 }
@@ -232,8 +236,23 @@ function validInk(e: unknown): e is InkElement {
   return o.type === 'ink' && typeof o.id === 'string' && typeof o.updatedAt === 'number' && Array.isArray(o.pts) && typeof o.color === 'string';
 }
 
-/** The stroke of one of our annotations; null for NextNote's text boxes and pictures, which stay in the file. */
-function parseAnnotation(lib: PdfLib, dict: PDFDictT, id: string, info: PageInfo, index: number): InkElement | null {
+function validText(e: unknown): e is TextElement {
+  if (!e || typeof e !== 'object') return false;
+  const o = e as Record<string, unknown>;
+  return (
+    o.type === 'text' &&
+    typeof o.id === 'string' &&
+    typeof o.updatedAt === 'number' &&
+    typeof o.x === 'number' &&
+    typeof o.y === 'number' &&
+    (o.w === null || typeof o.w === 'number') &&
+    !!o.doc &&
+    typeof o.doc === 'object'
+  );
+}
+
+/** The element of one of our annotations; null for NextNote's pictures, which stay in the file. */
+function parseAnnotation(lib: PdfLib, dict: PDFDictT, id: string, info: PageInfo, index: number): PageElement | null {
   const { PDFName, PDFArray, PDFNumber } = lib;
   const rectArr = dict.lookupMaybe(PDFName.of('Rect'), PDFArray);
   const rect = rectArr ? rectArr.asArray().map((v) => (v instanceof PDFNumber ? v.asNumber() : 0)) : null;
@@ -247,8 +266,8 @@ function parseAnnotation(lib: PdfLib, dict: PDFDictT, id: string, info: PageInfo
       data = null;
     }
     const raw = data?.el as unknown as { type?: unknown } | undefined;
-    if (raw && raw.type !== 'ink') return null;
-    if (data && validInk(data.el) && data.el.id === id) {
+    if (raw && raw.type !== 'ink' && raw.type !== 'text') return null;
+    if (data && (validInk(data.el) || validText(data.el)) && data.el.id === id) {
       let el = data.el;
       if (typeof el.z !== 'number') el = { ...el, z: el.updatedAt };
       // moved in another PDF app (same size, other place): follow it
@@ -265,7 +284,22 @@ function parseAnnotation(lib: PdfLib, dict: PDFDictT, id: string, info: PageInfo
     }
   }
   // the data got lost (e.g. another app rewrote the annotation): rebuild what we can
-  if (dict.lookup(PDFName.of('Subtype')) !== PDFName.of('Ink')) return null;
+  const subtype = dict.lookup(PDFName.of('Subtype'));
+  if (subtype === PDFName.of('FreeText') && rect) {
+    const text = textOf(lib, dict.lookup(PDFName.of('Contents'))) ?? '';
+    const corners = [applyMatrix(toDisplay, rect[0], rect[1]), applyMatrix(toDisplay, rect[2], rect[3])];
+    return {
+      id,
+      type: 'text',
+      x: r2(Math.min(corners[0][0], corners[1][0])),
+      y: r2(Math.min(corners[0][1], corners[1][1])),
+      w: null,
+      doc: paragraphDoc(text),
+      z: index,
+      updatedAt: 1,
+    };
+  }
+  if (subtype !== PDFName.of('Ink')) return null;
   const color = dict.lookupMaybe(PDFName.of('C'), PDFArray)?.asArray().map((v) => (v instanceof PDFNumber ? v.asNumber() : 0));
   const hex = color && color.length === 3 ? '#' + color.map((c) => Math.round(Math.min(1, Math.max(0, c)) * 255).toString(16).padStart(2, '0')).join('') : '#000000';
   const lists = dict.lookupMaybe(PDFName.of('InkList'), PDFArray);
@@ -283,7 +317,8 @@ function parseAnnotation(lib: PdfLib, dict: PDFDictT, id: string, info: PageInfo
   return { id, type: 'ink', tool: 'pen', color: hex, size: r2(w * PX_PER_PT), pts, sim: true, z: index, updatedAt: 1 };
 }
 
-function moveBy(el: InkElement, dx: number, dy: number): InkElement {
+function moveBy(el: PageElement, dx: number, dy: number): PageElement {
+  if (el.type === 'text') return { ...el, x: r2(el.x + dx), y: r2(el.y + dy) };
   const pts = el.pts.slice();
   for (let i = 0; i < pts.length; i += 3) {
     pts[i] = r2(pts[i] + dx);
@@ -294,8 +329,8 @@ function moveBy(el: InkElement, dx: number, dy: number): InkElement {
 
 // ------------------------------------------------------------------ writing
 
-/** Draw order: highlighter under pen (like on screen). */
-const layer = (el: InkElement) => (el.tool === 'highlighter' ? 0 : 1);
+/** Draw order: text, highlighter, pen (like on screen and in NextNote). */
+const layer = (el: PageElement) => (el.type === 'text' ? 0 : el.tool === 'highlighter' ? 1 : 2);
 
 type RGB = [number, number, number];
 
@@ -412,6 +447,130 @@ function inkOps(el: InkElement): { ops: string; alpha: number } {
   return { ops: `${rgbOps(color, false)}\n${outlineOps(outline)}`, alpha: 1 };
 }
 
+const STANDARD_FONTS: Record<string, string> = {
+  'sans--': 'Helvetica',
+  'sans-b-': 'Helvetica-Bold',
+  'sans--i': 'Helvetica-Oblique',
+  'sans-b-i': 'Helvetica-BoldOblique',
+  'serif--': 'Times-Roman',
+  'serif-b-': 'Times-Bold',
+  'serif--i': 'Times-Italic',
+  'serif-b-i': 'Times-BoldItalic',
+  'mono--': 'Courier',
+  'mono-b-': 'Courier-Bold',
+  'mono--i': 'Courier-Oblique',
+  'mono-b-i': 'Courier-BoldOblique',
+  // characters the text fonts lack (Greek letters, math symbols, check marks)
+  'symbol--': 'Symbol',
+  'dingbats--': 'ZapfDingbats',
+};
+
+const FALLBACK_KEYS = ['symbol--', 'dingbats--'];
+
+const fontKey = (f: FontRef) => `${f.face}-${f.bold ? 'b' : ''}-${f.italic ? 'i' : ''}`;
+
+/**
+ * The standard fonts: measured in a scratch document, embedded into the PDF only when used
+ * (unused font objects would stay in the file and pile up with every save).
+ */
+class FontSet implements Measurer {
+  private fonts = new Map<string, PDFFont>();
+  private charsets = new Map<string, Set<number>>();
+  private embedded = new Map<string, PDFFont>();
+  constructor(
+    private lib: PdfLib,
+    private doc: PDFDocument,
+  ) {}
+
+  async prepare() {
+    const scratch = await this.lib.PDFDocument.create();
+    for (const [k, name] of Object.entries(STANDARD_FONTS)) {
+      const font = await scratch.embedFont(name);
+      this.fonts.set(k, font);
+      this.charsets.set(k, new Set(font.getCharacterSet()));
+    }
+  }
+
+  /** The font objects in the PDF for these fonts. */
+  async refs(keys: Iterable<string>): Promise<Map<string, PDFRefT>> {
+    const out = new Map<string, PDFRefT>();
+    for (const k of keys) {
+      let font = this.embedded.get(k);
+      if (!font) {
+        font = await this.doc.embedFont(STANDARD_FONTS[k] ?? 'Helvetica');
+        this.embedded.set(k, font);
+      }
+      out.set(k, font.ref);
+    }
+    return out;
+  }
+
+  fontOf(key: string): PDFFont {
+    return this.fonts.get(key) ?? (this.fonts.get('sans--') as PDFFont);
+  }
+
+  /** Splits text into runs per font: the text's own font, or Symbol/ZapfDingbats for characters it lacks. */
+  segments(text: string, f: FontRef): Array<{ key: string; text: string }> {
+    const own = fontKey(f);
+    const out: Array<{ key: string; text: string }> = [];
+    for (const ch of text) {
+      const cp = ch.codePointAt(0) as number;
+      const key = this.charsets.get(own)?.has(cp) ? own : (FALLBACK_KEYS.find((k) => this.charsets.get(k)?.has(cp)) ?? own);
+      const last = out[out.length - 1];
+      if (last?.key === key) last.text += ch;
+      else out.push({ key, text: ch });
+    }
+    return out;
+  }
+
+  /** Replaces characters that none of the fonts can show. */
+  clean(text: string, f: FontRef): string {
+    const sets = [this.charsets.get(fontKey(f)), ...FALLBACK_KEYS.map((k) => this.charsets.get(k))].filter((x): x is Set<number> => !!x);
+    if (!sets.length) return text;
+    let out = '';
+    for (const ch of text) out += ch === '\n' || sets.some((set) => set.has(ch.codePointAt(0) as number)) ? ch : '?';
+    return out;
+  }
+
+  width(text: string, f: FontRef, size: number): number {
+    return this.segments(text, f).reduce((w, seg) => w + this.fontOf(seg.key).widthOfTextAtSize(seg.text, size), 0);
+  }
+}
+
+function textOpsToPdf(ops: TextOp[], ox: number, oy: number, fonts: FontSet, fontNames: Map<string, string>): string {
+  const rgb = (c: TextRGB, stroke: boolean) => rgbOps(c as RGB, stroke);
+  const out: string[] = [];
+  for (const op of ops) {
+    switch (op.kind) {
+      case 'rect':
+        if (op.stroke) out.push(`${rgb(op.color, true)} ${num(op.stroke)} w ${num(ox + op.x)} ${num(oy + op.y)} ${num(op.w)} ${num(op.h)} re S`);
+        else out.push(`${rgb(op.color, false)} ${num(ox + op.x)} ${num(oy + op.y)} ${num(op.w)} ${num(op.h)} re f`);
+        break;
+      case 'line':
+        out.push(`${rgb(op.color, true)} ${num(op.width)} w 1 J ${num(ox + op.x1)} ${num(oy + op.y1)} m ${num(ox + op.x2)} ${num(oy + op.y2)} l S`);
+        break;
+      case 'circle':
+        out.push(`${rgb(op.color, false)} ${ellipseOps(ox + op.cx, oy + op.cy, op.r, op.r)} f`);
+        break;
+      case 'text': {
+        // y points down in our coordinates: flip the text back upright
+        const parts = [`BT ${rgb(op.color, false)} 1 0 0 -1 ${num(ox + op.x)} ${num(oy + op.y)} Tm`];
+        for (const seg of fonts.segments(op.text, op.font)) {
+          let name = fontNames.get(seg.key);
+          if (!name) {
+            name = `F${fontNames.size}`;
+            fontNames.set(seg.key, name);
+          }
+          parts.push(`/${name} ${num(op.size)} Tf ${fonts.fontOf(seg.key).encodeText(seg.text).toString()} Tj`);
+        }
+        out.push(`${parts.join(' ')} ET`);
+        break;
+      }
+    }
+  }
+  return out.join('\n');
+}
+
 /** Old tombstones go, so that the list does not grow forever. */
 export function pruneTombstones(tombstones: Record<ID, number>, nowTs: number): Record<ID, number> {
   const out: Record<ID, number> = {};
@@ -419,11 +578,17 @@ export function pruneTombstones(tombstones: Record<ID, number>, nowTs: number): 
   return out;
 }
 
-/** Writes the strokes into the file without strokes (ReadResult.clean, or the original file if it had none). */
+export interface WriteOptions {
+  /** On-screen sizes of text boxes, if known (an automatic width follows the text). */
+  measured?: Map<ID, { w: number; h: number }>;
+}
+
+/** Writes the annotations into the file without them (ReadResult.clean, or the original file if it had none). */
 export async function writeAnnotatedPdf(
   clean: Uint8Array,
   storedPages: PdfPageBox[],
-  body: { elements: Record<ID, InkElement>; tombstones: Record<ID, number>; baseId?: string | null },
+  body: { elements: Record<ID, PageElement>; tombstones: Record<ID, number>; baseId?: string | null },
+  opts: WriteOptions = {},
 ): Promise<Uint8Array> {
   const lib = await loadPdfLib();
   const doc = await openDoc(lib, clean);
@@ -437,6 +602,10 @@ export async function writeAnnotatedPdf(
   if (!sameLayout(storedPages, boxes)) elements = relayout(elements, storedPages, boxes);
   elements.sort((a, b) => layer(a) - layer(b) || a.z - b.z || (a.id < b.id ? -1 : 1));
 
+  const fonts = new FontSet(lib, doc);
+  if (elements.some((e) => e.type === 'text')) await fonts.prepare();
+  const textDefaults = { fontSize: DEFAULT_FONT_SIZE, fontFamily: DEFAULT_FONT };
+
   for (const el of elements) {
     if (!slots.length) break;
     const pi = elementPage(el, slots);
@@ -445,26 +614,52 @@ export async function writeAnnotatedPdf(
     const local = toPageLocal(el, slots[pi]);
     const cm = `${toUser.map(num).join(' ')} cm`;
     const resources: LiteralDict = {};
-    const { ops, alpha } = inkOps(local);
-    let content = ops;
-    if (alpha < 1) {
-      resources.ExtGState = { G0: { CA: alpha, ca: alpha } };
-      content = `/G0 gs\n${ops}`;
+    const extra: LiteralDict = {};
+    let content: string;
+    let bounds: { x: number; y: number; w: number; h: number };
+    let subtype: string;
+
+    if (local.type === 'ink') {
+      subtype = 'Ink';
+      const { ops, alpha } = inkOps(local);
+      content = ops;
+      if (alpha < 1) {
+        resources.ExtGState = { G0: { CA: alpha, ca: alpha } };
+        content = `/G0 gs\n${ops}`;
+      }
+      const b = strokeBounds(local);
+      const pad = local.size / 2 + 2;
+      bounds = { x: b.x - pad, y: b.y - pad, w: b.w + 2 * pad, h: b.h + 2 * pad };
+      const runs = local.shape ? strokeRuns(local) : [local.pts.filter((_, i) => i % 3 !== 2)];
+      extra.InkList = runs.map((run) => {
+        const arr: number[] = [];
+        for (let i = 0; i + 1 < run.length; i += 2) arr.push(...applyMatrix(toUser, run[i], run[i + 1]).map(r2));
+        return arr;
+      });
+      extra.C = parseColor(local.color).map(r2);
+      extra.BS = { W: r2(local.size / PX_PER_PT), S: 'S' };
+    } else {
+      subtype = 'FreeText';
+      const m = opts.measured?.get(local.id);
+      const lay = layoutText(local.doc, { w: local.w, measuredW: m?.w }, textDefaults, fonts);
+      const fontNames = new Map<string, string>();
+      content = textOpsToPdf(lay.ops, local.x, local.y, fonts, fontNames);
+      const refs = await fonts.refs(fontNames.keys());
+      const fontRes: Record<string, PDFRefT> = {};
+      for (const [key, name] of fontNames) fontRes[name] = refs.get(key) as PDFRefT;
+      if (fontNames.size) resources.Font = fontRes;
+      bounds = { x: local.x, y: local.y, w: lay.width, h: Math.max(lay.height, m?.h ?? 0) };
+      extra.Contents = PDFHexString.fromText(docToText(local.doc));
+      extra.DA = PDFString.of(`/Helv ${num(DEFAULT_FONT_SIZE)} Tf 0 g`);
+      extra.BS = { W: 0 };
     }
-    const b = strokeBounds(local);
-    const pad = local.size / 2 + 2;
-    const rect = userRect(toUser, b.x - pad, b.y - pad, b.w + 2 * pad, b.h + 2 * pad);
-    const runs = local.shape ? strokeRuns(local) : [local.pts.filter((_, i) => i % 3 !== 2)];
-    const inkList = runs.map((run) => {
-      const arr: number[] = [];
-      for (let i = 0; i + 1 < run.length; i += 2) arr.push(...applyMatrix(toUser, run[i], run[i + 1]).map(r2));
-      return arr;
-    });
+
+    const rect = userRect(toUser, bounds.x, bounds.y, bounds.w, bounds.h);
     const ap = ctx.flateStream(`q ${cm}\n${content}\nQ`, { Type: 'XObject', Subtype: 'Form', BBox: rect, Resources: resources });
     const data: StoredData = { v: FORMAT, el: local, rect };
     const annot = ctx.obj({
       Type: 'Annot',
-      Subtype: 'Ink',
+      Subtype: subtype,
       Rect: rect,
       F: 4,
       P: page.ref,
@@ -473,9 +668,7 @@ export async function writeAnnotatedPdf(
       T: PDFHexString.fromText('NextPDF'),
       AP: { N: ctx.register(ap) },
       [DATA_KEY]: ctx.register(ctx.flateStream(jsonBytes(data))),
-      InkList: inkList,
-      C: parseColor(local.color).map(r2),
-      BS: { W: r2(local.size / PX_PER_PT), S: 'S' },
+      ...extra,
     });
     const ref = ctx.register(annot);
     const annots = page.node.lookupMaybe(PDFName.of('Annots'), PDFArray);
